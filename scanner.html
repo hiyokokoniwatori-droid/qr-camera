@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QR巡視</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1020;color:#f6f7fb;font:16px system-ui,sans-serif}
+main{max-width:650px;margin:auto;padding:16px}
+section{background:#17233e;padding:16px;border-radius:16px;margin:12px 0}
+h1{font-size:24px;margin:8px 0}
+button{font:inherit;padding:14px;border-radius:10px;border:1px solid #45618c;width:100%;margin:5px 0;background:#2449a8;color:white;font-weight:bold;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+.secondary{background:#223453}
+.lit{background:#725522}
+progress{width:100%;height:18px;accent-color:#61d99a}
+.rooms{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.room{padding:10px;background:#223453;border-radius:8px;overflow-wrap:anywhere}
+.done{color:#61d99a}.pending{color:#ffd078}
+small{color:#b9c6db}label{display:block;padding:8px 0}input{margin-right:8px}
+#reader{width:100%;overflow:hidden;border-radius:10px}
+#status{min-height:44px;white-space:pre-wrap;overflow-wrap:anywhere;color:#d5def0;padding:8px 0}
+.controls{display:flex;gap:8px}.controls button{flex:1;min-width:0}
+[hidden]{display:none!important}
+</style>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+<main>
+<h1 id="title">QR巡視</h1>
+<section>
+  <div id="progress">準備中…</div>
+  <progress id="bar" value="0"></progress>
+  <button id="start" disabled>カメラ起動</button>
+  <div id="reader"></div>
+  <div class="controls">
+    <button id="light" class="secondary" hidden>ライトをつける</button>
+    <button id="sound" class="secondary">効果音を消す</button>
+  </div>
+  <div id="status" role="status">準備中…</div>
+  <button id="retry" hidden>再送信</button>
+  <button id="verify" class="secondary" hidden>保存結果だけ確認</button>
+  <label><input id="only" type="checkbox">未点検のみ表示</label>
+  <div id="rooms" class="rooms"></div>
+  <button id="finish" class="secondary" disabled>巡視を終了して階層選択へ</button>
+</section>
+</main>
+<script>
+// 汎用カメラ画面。学校名、教職員名、GAS URL、教室一覧をソースに記載しない。
+// GASから渡された選択階の設定はブラウザのメモリ内だけで使用する。
+const $=id=>document.getElementById(id);
+const tokenRe=/^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}){2}$/i;
+let cfg=null;
+try {
+  cfg=JSON.parse(new URLSearchParams(location.hash.slice(1)).get('session')||'null');
+} catch(_) {}
+// リクエストやチェックリストの情報をアドレス欄から消す。
+// 更新した場合はGASから開き直す。キャッシュや永続ストレージには入れない。
+try{history.replaceState(null,'',location.pathname+location.search);}catch(_){}
+function validConfig(c){
+  return c&&tokenRe.test(c.token||'')&&
+    /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(c.endpoint||'')&&
+    Array.isArray(c.rooms)&&c.rooms.length>0&&c.rooms.length<=100&&
+    c.rooms.every(r=>r&&typeof r.id==='string'&&typeof r.label==='string')&&
+    new Set(c.rooms.map(r=>r.id)).size===c.rooms.length&&Array.isArray(c.checked);
+}
+function msg(s){$('status').textContent=s;}
+
+if(!validConfig(cfg)){
+  msg('巡視アプリの階層選択から、もう一度このカメラ画面を開いてください。');
+  $('progress').textContent='接続情報なし';
+  $('sound').disabled=true;$('only').disabled=true;
+}else{
+  initialize(cfg);
+}
+function initialize(cfg){
+  const labels=new Map(cfg.rooms.map(r=>[r.id,r.label]));
+  const allowed=new Set(labels.keys());
+  let checked=new Set(cfg.checked.filter(c=>allowed.has(c)));
+  let queue=[],pending=null,failed=false,expired=false,networkBusy=false,pumpTimer=null;
+  let scanner=null,starting=false,running=false,light=false,lightBusy=false,sound=true,audio=null,exiting=false;
+  let lastWrong='',lastWrongAt=0;
+  $('title').textContent=cfg.floor+'の巡視';
+  $('bar').max=allowed.size;
+  $('start').disabled=false;$('finish').disabled=false;
+
+  function waitingCodes(){
+    return new Set([...(pending?pending.codes:[]),...queue].filter(c=>!checked.has(c)));
+  }
+  function render(){
+    const waiting=waitingCodes();
+    $('progress').textContent=checked.size+' / '+allowed.size+' 完了'+(waiting.size?'（保存待ち '+waiting.size+'）':'');
+    $('bar').value=checked.size;
+    $('rooms').replaceChildren();
+    cfg.rooms.forEach(r=>{
+      const done=checked.has(r.id),wait=waiting.has(r.id);
+      if(done&&$('only').checked)return;
+      const d=document.createElement('div');d.className='room'+(done?' done':wait?' pending':'');
+      d.textContent=(done?'✓ ':wait?'… ':'□ ')+r.label+(wait?'（保存待ち）':'');
+      $('rooms').append(d);
+    });
+    $('finish').disabled=exiting;
+    $('start').disabled=starting||running||exiting||expired||checked.size===allowed.size;
+    $('retry').hidden=!(failed&&!expired);
+    $('verify').hidden=!(failed&&!expired);
+  }
+  function parse(v){
+    try{const u=new URL(String(v));v=u.searchParams.get('code')||u.searchParams.get('room')||v;}catch(_){}
+    return String(v||'').normalize('NFKC').trim().toUpperCase();
+  }
+  function beep(){
+    try{if(navigator.vibrate)navigator.vibrate(80);}catch(_){}
+    if(!sound||!audio)return;
+    try{
+      const o=audio.createOscillator(),g=audio.createGain();
+      o.connect(g);g.connect(audio.destination);o.frequency.value=880;g.gain.value=.12;
+      o.start();o.stop(audio.currentTime+.12);
+    }catch(_){}
+  }
+  // GASの確認APIは読み取り専用。POSTが成功したように見えても、
+  // 保存確認の応答を得るまでは緑色のチェックを付けない。
+  function ack(id){
+    return new Promise(resolve=>{
+      const cb='qrAck_'+crypto.randomUUID().replace(/-/g,'');
+      const script=document.createElement('script');let settled=false,timer;
+      function finish(value){
+        if(settled)return;settled=true;clearTimeout(timer);script.remove();
+        delete window[cb];resolve(value);
+      }
+      window[cb]=finish;
+      script.onerror=()=>finish(null);
+      timer=setTimeout(()=>finish(null),7000);
+      const url=new URL(cfg.endpoint);
+      url.search=new URLSearchParams({action:'ack',token:cfg.token,id,callback:cb});
+      script.referrerPolicy='no-referrer';script.src=url.href;document.head.append(script);
+    });
+  }
+  const pause=ms=>new Promise(r=>setTimeout(r,ms));
+  async function post(batch){
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),15000);
+    try{
+      await fetch(cfg.endpoint,{
+        method:'POST',mode:'no-cors',credentials:'omit',
+        headers:{'Content-Type':'text/plain'},
+        body:JSON.stringify({token:cfg.token,id:batch.id,codes:batch.codes}),
+        signal:controller.signal
+      });
+    }catch(_){/* 正否はackで確かめる */}
+    finally{clearTimeout(timer);}
+  }
+  async function transmit(batch,sendAgain){
+    if(networkBusy||!batch||exiting)return;
+    networkBusy=true;failed=false;render();
+    msg((sendAgain?'送信・保存確認中…':'保存結果確認中…')+'\n'+batch.codes.map(c=>labels.get(c)).join('、'));
+    try{
+      if(sendAgain)await post(batch);
+      let result=null;
+      for(let i=0;i<3;i++){
+        const r=await ack(batch.id);
+        if(r&&r.state==='received'){result=r;break;}
+        if(r&&r.state==='expired'){expired=true;break;}
+        if(i<2)await pause(900);
+      }
+      if(expired){
+        failed=true;await stopCamera();
+        msg('巡視の期限が切れました。保存済みの記録は残ります。階層選択に戻って、未点検箇所を確認してください。');
+        render();return;
+      }
+      if(!result||!Array.isArray(result.checked)||
+         !batch.codes.every(c=>result.checked.includes(c))){
+        failed=true;
+        msg('保存が確認できません。通信を確認し「再送信」を押してください。');
+        return;
+      }
+      result.checked.filter(c=>allowed.has(c)).forEach(c=>checked.add(c));
+      queue=queue.filter(c=>!checked.has(c));
+      pending=null;
+      msg('✓ '+batch.codes.map(c=>labels.get(c)).join('、')+'　保存済み');
+      if(checked.size===allowed.size){
+        queue=[];await stopCamera();msg('点検完了！ 全箇所の保存を確認しました。');
+      }
+    }catch(_){
+      failed=true;
+      msg('保存確認に失敗しました。「再送信」を押してください。');
+    }finally{
+      networkBusy=false;render();
+      if(!pending&&!expired)schedulePump();
+    }
+  }
+  // 短時間に続けて読み取った分は一括送信して通信回数を減らす。
+  function schedulePump(){
+    if(pending||networkBusy||expired||exiting||!queue.length||pumpTimer)return;
+    pumpTimer=setTimeout(()=>{
+      pumpTimer=null;
+      if(pending||networkBusy||expired||exiting)return;
+      queue=queue.filter(c=>!checked.has(c));
+      if(!queue.length){render();return;}
+      pending={id:crypto.randomUUID(),codes:queue.splice(0)};
+      render();transmit(pending,true);
+    },200);
+  }
+  function onScan(v){
+    if(expired||exiting||checked.size===allowed.size)return;
+    const c=parse(v);
+    if(!allowed.has(c)){
+      if(c!==lastWrong||Date.now()-lastWrongAt>3000){
+        lastWrong=c;lastWrongAt=Date.now();
+        if(!failed)msg('選択した階のQRコードではありません。');
+      }
+      return;
+    }
+    if(checked.has(c)||waitingCodes().has(c))return;
+    queue.push(c);render();beep();
+    if(!failed)msg('読み取り成功：'+labels.get(c)+'（保存待ち）');
+    schedulePump();
+  }
+  function resetLight(){
+    light=false;$('light').hidden=true;$('light').textContent='ライトをつける';$('light').classList.remove('lit');
+  }
+  async function stopCamera(){
+    const instance=scanner;
+    if(instance){
+      try{if(instance.isScanning)await instance.stop();}catch(_){}
+      try{instance.clear();}catch(_){}
+      if(scanner===instance)scanner=null;
+    }
+    running=false;resetLight();render();
+  }
+  $('start').onclick=async()=>{
+    if(starting||running||exiting||expired||checked.size===allowed.size)return;
+    starting=true;render();
+    try{
+      if(!audio){
+        const AC=window.AudioContext||window.webkitAudioContext;
+        if(AC)audio=new AC();
+      }
+      if(audio)audio.resume().catch(()=>{});
+    }catch(_){}
+    try{
+      if(typeof Html5Qrcode==='undefined')throw Error('QR読み取りライブラリを取得できません');
+      scanner=new Html5Qrcode('reader');
+      await scanner.start({facingMode:'environment'},{fps:10,qrbox:(w,h)=>{
+        const s=Math.floor(Math.min(w,h)*.7);return {width:s,height:s};
+      }},onScan,()=>{});
+      running=true;
+      try{$('light').hidden=!scanner.getRunningTrackCapabilities().torch;}catch(_){$('light').hidden=true;}
+      if(!waitingCodes().size&&!failed)msg('QRコードを読み取ってください。');
+    }catch(e){
+      await stopCamera();msg('カメラ起動失敗：'+String(e));
+    }finally{starting=false;render();}
+  };
+  $('light').onclick=async()=>{
+    if(!running||!scanner||lightBusy)return;
+    lightBusy=true;$('light').disabled=true;
+    try{
+      const next=!light;
+      await scanner.applyVideoConstraints({advanced:[{torch:next}]});
+      light=next;$('light').textContent=light?'ライトを消す':'ライトをつける';
+      $('light').classList.toggle('lit',light);
+    }catch(e){msg('ライト操作失敗：'+String(e));}
+    finally{lightBusy=false;$('light').disabled=false;}
+  };
+  $('sound').onclick=()=>{
+    sound=!sound;$('sound').textContent=sound?'効果音を消す':'効果音をつける';
+    if(sound&&audio)audio.resume().catch(()=>{});
+  };
+  $('only').onchange=render;
+  $('retry').onclick=()=>{if(pending)transmit(pending,true);};
+  $('verify').onclick=()=>{if(pending)transmit(pending,false);};
+  $('finish').onclick=async()=>{
+    if(starting){msg('カメラ準備が終わるまでお待ちください。');return;}
+    if(!expired&&(networkBusy||pending||queue.length)){
+      msg('保存待ちの記録があります。保存確認後に終了してください。');return;
+    }
+    if(expired&&waitingCodes().size&&!confirm('保存未確認の箇所があります。階層選択に戻り確認しますか？'))return;
+    exiting=true;render();await stopCamera();
+    // 元のタブに戻る。閉じられないブラウザでは通常のGASページへ移動。
+    window.close();
+    setTimeout(()=>location.replace(cfg.endpoint),300);
+  };
+  window.addEventListener('beforeunload',e=>{
+    if(!exiting&&waitingCodes().size){e.preventDefault();e.returnValue='';}
+  });
+  window.addEventListener('pagehide',()=>{
+    if(scanner&&scanner.isScanning)scanner.stop().catch(()=>{});
+  });
+  render();
+  msg(checked.size===allowed.size?'本日の点検は完了しています。':'カメラ起動を押してください。');
+}
+</script>
+</body>
+</html>
