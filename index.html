@@ -1,8 +1,157 @@
-<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QR連携診断</title><script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script><body style="font:18px sans-serif;padding:20px"><h2>QR連携診断</h2><button id="start">カメラ起動</button><button id="stop">停止</button><button id="retry" hidden>再送信</button><div id="reader" style="max-width:480px"></div><p id="status">テストQRのみ読み取ります。</p><script>
-const p=new URLSearchParams(location.hash.slice(1));const token=p.get('token'),endpoint=p.get('endpoint');
-const msg=document.getElementById('status'),start=document.getElementById('start'),stop=document.getElementById('stop'),retry=document.getElementById('retry');
-let scanner,busy=false,running=false;
-async function send(){retry.hidden=true;try{await fetch(endpoint,{method:'POST',mode:'no-cors',credentials:'omit',headers:{'Content-Type':'text/plain'},body:JSON.stringify({token,code:'TEST-QR-123'})});msg.textContent='送信処理終了。元のGAS画面に戻り、連携成功の表示を確認してください。';}catch(e){msg.textContent='通信失敗: '+e.message;}retry.hidden=false;}
-start.onclick=async()=>{if(running||busy)return; if(!token||!/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint||'')){msg.textContent='GAS診断画面から開いてください。';return;}start.disabled=true;try{scanner=new Html5Qrcode('reader');await scanner.start({facingMode:'environment'},{fps:10,qrbox:220},async code=>{if(busy||code!=='TEST-QR-123')return;busy=true;msg.textContent='QR認識成功。送信中…';try{await scanner.stop();}catch(e){}running=false;await send();});running=true;msg.textContent='テストQRを映してください。';}catch(e){msg.textContent='起動失敗: '+String(e);start.disabled=false;}};
-stop.onclick=async()=>{if(running){await scanner.stop();running=false;start.disabled=false;msg.textContent='停止';}};retry.onclick=send;
-</script></body></html>
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QR連携診断 v2</title>
+<style>
+*{box-sizing:border-box}body{font:16px system-ui,sans-serif;max-width:560px;margin:24px auto;padding:16px;color:#17233e;background:#f6f8fc}
+button,a{display:block;text-align:center;width:100%;padding:15px;margin:10px 0;border:0;border-radius:10px;font:inherit;font-weight:bold;background:#2449a8;color:white;text-decoration:none}
+button:disabled{opacity:.55}#reader{width:100%}#status{padding:16px;background:white;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}.secondary{background:#e5eaf4;color:#17233e}[hidden]{display:none!important}
+</style>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+</head>
+<body>
+<h1>QR連携診断 v2</h1>
+<button id="start">カメラ起動</button>
+<div id="reader"></div>
+<button id="stop" class="secondary" disabled>カメラ停止</button>
+<div id="status" role="status">準備中…</div>
+<button id="retry" hidden>再送信</button>
+<button id="verify" class="secondary" hidden>受信結果だけ確認</button>
+<a id="back" class="secondary" hidden>GASで受信結果を見る</a>
+<form id="direct" method="post" target="_blank" hidden>
+  <input type="hidden" name="kind" value="direct_test">
+  <input type="hidden" name="token" id="formToken">
+  <input type="hidden" name="code" value="TEST-QR-123">
+  <button type="submit" class="secondary">別方式で直接送信（診断用）</button>
+</form>
+<script>
+const params = new URLSearchParams(location.hash.slice(1));
+const token = params.get('token') || '';
+const endpoint = params.get('endpoint') || '';
+const valid = /^[a-f0-9-]{36}$/i.test(token) &&
+  /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint);
+const el = id => document.getElementById(id);
+let scanner = null, running = false, detected = false, busy = false;
+const TEST = 'TEST-QR-123';
+function msg(s) { el('status').textContent = s; }
+function pause(ms) { return new Promise(r => setTimeout(r,ms)); }
+// JSONPはテスト結果の読み取り専用。毎回新しいコールバックを使用する。
+function ack() {
+  return new Promise(resolve => {
+    const callback = 'qrAck_' + crypto.randomUUID().replace(/-/g,'');
+    const script = document.createElement('script');
+    let settled = false, timer;
+    function finish(value) {
+      if (settled) return;
+      settled = true; clearTimeout(timer); script.remove();
+      delete window[callback]; resolve(value);
+    }
+    window[callback] = finish;
+    script.onerror = () => finish(null);
+    timer = setTimeout(() => finish(null), 7000);
+    const u = new URL(endpoint);
+    u.search = new URLSearchParams({action:'ack',token,callback});
+    script.referrerPolicy = 'no-referrer';
+    script.src = u.href;
+    document.head.append(script);
+  });
+}
+function success(result) {
+  msg('連携成功！ GASが受信しました。\nQR：' + result.code +
+      '\n受信時刻：' + result.time);
+  el('retry').hidden = true; el('verify').hidden = true; el('direct').hidden = true;
+  el('back').hidden = false;
+}
+async function waitForAck() {
+  let sawWaiting = false;
+  for (let i = 0; i < 3; i++) {
+    const result = await ack();
+    if (result && result.state === 'received') { success(result); return; }
+    if (result && result.state === 'expired') {
+      msg('診断の期限切れです。GASに戻り、新しくテストしてください。');
+      el('back').hidden = false; return;
+    }
+    if (result && result.state === 'waiting') sawWaiting = true;
+    if (i < 2) await pause(900);
+  }
+  msg(sawWaiting
+    ? 'GASには接続できましたが、QRの受信はまだ確認できません。'
+    : 'カメラ画面から受信確認ができませんでした。通信結果が不明です。');
+  el('retry').hidden = false; el('verify').hidden = false;
+  el('back').hidden = false; el('direct').hidden = false;
+}
+async function send() {
+  if (busy || !detected) return;
+  busy = true; el('retry').hidden = true; el('verify').hidden = true;
+  el('direct').hidden = true;
+  msg('QR認識成功：' + TEST + '\nGASに送信・受信確認中…');
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      await fetch(endpoint, {
+        method:'POST',mode:'no-cors',credentials:'omit',
+        headers:{'Content-Type':'text/plain'},
+        body:JSON.stringify({token,code:TEST}),signal:controller.signal
+      });
+    } catch (_) { /* POSTの成否はGAS側の結果で判断する */ }
+    finally {clearTimeout(timer);}
+    await waitForAck();
+  } finally { busy = false; }
+}
+async function stopCamera() {
+  if (scanner) {
+    try { if (scanner.isScanning) await scanner.stop(); } catch (_) {}
+    try { scanner.clear(); } catch (_) {}
+    scanner = null;
+  }
+  running = false; el('stop').disabled = true;
+}
+function onScan(code) {
+  if (detected || code !== TEST) return;
+  detected = true;
+  msg('QR認識成功。送信中…');
+  stopCamera().finally(send);
+}
+el('start').onclick = async () => {
+  if (!valid || running || busy || detected) return;
+  el('start').disabled = true;
+  try {
+    scanner = new Html5Qrcode('reader');
+    await scanner.start({facingMode:'environment'}, {fps:10,qrbox:220},onScan,()=>{});
+    if (!detected) {
+      running = true; el('stop').disabled = false;
+      msg('テストQR（TEST-QR-123）を映してください。');
+    }
+  } catch (e) {
+    await stopCamera();
+    msg('カメラ起動失敗：' + String(e)); el('start').disabled = false;
+  }
+};
+el('stop').onclick = async () => {
+  await stopCamera(); if (!detected) { el('start').disabled = false; msg('停止しました。'); }
+};
+el('retry').onclick = send;
+el('verify').onclick = async () => {
+  if (busy || !detected) return;
+  busy = true;
+  el('retry').hidden = true; el('verify').hidden = true; el('direct').hidden = true;
+  msg('GASの受信結果を確認中…');
+  try { await waitForAck(); } finally {busy = false;}
+};
+window.addEventListener('pagehide', () => { if (scanner && scanner.isScanning) scanner.stop().catch(()=>{}); });
+if (valid) {
+  // 同じセッションの結果を、元のタブが再読み込みされても開けるようにする。
+  el('back').href = endpoint + '?' + new URLSearchParams({resume:token});
+  el('direct').action = endpoint; el('formToken').value = token;
+  msg('カメラ起動を押してください。');
+} else {
+  el('start').disabled = true;
+  msg('先にGASの「QR連携診断 v2」から開いてください。');
+}
+</script>
+</body>
+</html>
